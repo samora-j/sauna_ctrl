@@ -57,6 +57,23 @@ class AppState:
 
 
 class Display:
+    """240x240 ST7789 panel.
+
+    A flush is expensive: ShowImage rotates the whole frame, converts it to
+    RGB565 via numpy and then materialises a 115 200-element Python list before
+    writing it out over SPI in 4 KB chunks. On a single-core Pi Zero that takes
+    long enough to matter, and because it is synchronous it blocks the asyncio
+    event loop -- while it runs, nothing is read from the sbRIO WebSocket.
+
+    update_temp/update_aroma used to be called for every inbound sensor frame,
+    so the panel was fully redrawn twice per frame regardless of whether the
+    displayed value had changed. That was the bulk of the bridge's CPU use and
+    the reason the socket receive buffer kept overflowing. Each setter now
+    renders its label first and returns without touching PIL or SPI when the
+    text is unchanged, which is the common case: the values are shown to one
+    decimal and move slowly.
+    """
+
     def __init__(self, hw: ST7789.ST7789):
         self._hw = hw
         self._font = ImageFont.truetype(_FONT_PATH, 30)
@@ -65,23 +82,25 @@ class Display:
         self._draw.text((5, 10),  "  Power:", fill="WHITE", font=self._font)
         self._draw.text((5, 80),  "   Temp:", fill="WHITE", font=self._font)
         self._draw.text((5, 150), "  Aroma:", fill="WHITE", font=self._font)
+        self._shown: dict = {"power": None, "temp": None, "aroma": None}
+        self._flush()
+
+    def _set(self, field: str, label: str, box, origin):
+        if self._shown[field] == label:
+            return
+        self._shown[field] = label
+        self._draw.rectangle(box, fill="BLACK")
+        self._draw.text(origin, label.rjust(5), fill="WHITE", font=self._font)
         self._flush()
 
     def update_power(self, on: bool):
-        label = "ON" if on else "OFF"
-        self._draw.rectangle((130, 0, 240, 40), fill="BLACK")
-        self._draw.text((130, 10), label.rjust(5), fill="WHITE", font=self._font)
-        self._flush()
+        self._set("power", "ON" if on else "OFF", (130, 0, 240, 40), (130, 10))
 
     def update_temp(self, val: float):
-        self._draw.rectangle((130, 80, 240, 120), fill="BLACK")
-        self._draw.text((130, 80), f"{val:.1f}".rjust(5), fill="WHITE", font=self._font)
-        self._flush()
+        self._set("temp", f"{val:.1f}", (130, 80, 240, 120), (130, 80))
 
     def update_aroma(self, val: float):
-        self._draw.rectangle((130, 150, 240, 190), fill="BLACK")
-        self._draw.text((130, 150), f"{val:.1f}".rjust(5), fill="WHITE", font=self._font)
-        self._flush()
+        self._set("aroma", f"{val:.1f}", (130, 150, 240, 190), (130, 150))
 
     def _flush(self):
         self._hw.ShowImage(self._img.rotate(180))

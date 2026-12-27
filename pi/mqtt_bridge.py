@@ -58,6 +58,9 @@ class MQTTBridge:
             "Aromi_Volume": (None, 0.0),
         }
         self._bin: dict = {"door": None, "kiuas_button": None}
+        # Last time the door state was actually published, so it can be
+        # refreshed periodically as well as on change (see on_sensors).
+        self._door_t: float = 0.0
 
         self._last_batch: float | None = None
         self._stream_online: bool = False
@@ -83,6 +86,22 @@ class MQTTBridge:
     # Callbacks invoked by ws_client                                       #
     # ------------------------------------------------------------------ #
 
+    async def _safe_publish(self, client, topic, payload, *, qos=0, retain=False):
+        """Publish, logging and swallowing broker errors.
+
+        on_sensors runs inside the WebSocket read loop, so an exception here
+        aborts the rest of the batch and no further frames are read until the
+        connection is re-established. Returns True only if the publish went out,
+        letting callers leave their de-duplication state untouched on failure so
+        the value is retried on the next batch.
+        """
+        try:
+            await client.publish(topic, payload, qos=qos, retain=retain)
+            return True
+        except aiomqtt.MqttError as exc:
+            log.warning("Publish to %s failed: %s", topic, exc)
+            return False
+
     async def on_sensors(self, msg: dict):
         client = self._client
         if client is None:
@@ -107,25 +126,42 @@ class MQTTBridge:
                 or abs(val - prev_val) >= delta
                 or (now - prev_t) >= _PERIODIC_S
             ):
-                await client.publish(topic, f"{val:.1f}", qos=1)
-                self._rl[key] = (val, now)
+                # qos=0: these are refreshed every _PERIODIC_S anyway, so a
+                # dropped one self-heals. qos=1 awaited a broker round-trip
+                # inside the inbound read loop, which stalled it on a slow
+                # broker and raised MqttError straight out of on_sensors --
+                # skipping the door handling below for that whole batch.
+                if await self._safe_publish(client, topic, f"{val:.1f}"):
+                    self._rl[key] = (val, now)
 
         kiuas_btn = msg.get("Kiuas_Button")
         if kiuas_btn is not None:
             if not kiuas_btn and self._bin["kiuas_button"]:  # falling edge = release
                 log.debug("Kiuas button released — publishing power_btn_pressed")
-                await client.publish("sauna_ctrl/power_btn/action", "power_btn_pressed", qos=1)
+                await self._safe_publish(
+                    client, "sauna_ctrl/power_btn/action", "power_btn_pressed", qos=1
+                )
             self._bin["kiuas_button"] = kiuas_btn
 
         door = msg.get("Door")
-        if door is not None and door != self._bin["door"]:
+        if door is not None and (
+            door != self._bin["door"] or (now - self._door_t) >= _PERIODIC_S
+        ):
             # Door=true → open → HA ON; Door=false → closed → HA OFF.
-            # Retained so HA gets the current state on (re)subscribe — the door
-            # publishes on change only, so without retain a restart shows unknown.
-            await client.publish(
-                "SaunaControl/door", "ON" if door else "OFF", qos=1, retain=True
-            )
-            self._bin["door"] = door
+            # Retained so HA gets the current state on (re)subscribe.
+            #
+            # Republished every _PERIODIC_S as well as on change. Edge-only
+            # publishing made a missed transition permanent: inbound frames can
+            # be dropped when the kernel receive buffer for the sbRIO socket
+            # overflows, and the temps above survived that only because they
+            # refresh on a timer. The door had no such refresh, so a single
+            # lost edge left HA asserting a stale state indefinitely.
+            if await self._safe_publish(
+                client, "SaunaControl/door", "ON" if door else "OFF",
+                qos=1, retain=True,
+            ):
+                self._bin["door"] = door
+                self._door_t = now
 
         ceiling = msg.get("Ceiling_Temp")
         aromi = msg.get("Aromi_Volume")
