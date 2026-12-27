@@ -31,6 +31,15 @@ _DEVICE = {
 }
 _AVAIL = {"topic": "sauna_ctrl/availability"}
 
+# Fixed MQTT client id. Without one, aiomqtt generates a random id per
+# connection, so after an unclean drop (power loss) the broker treats the dead
+# session as an unrelated client and reaps it only when its keepalive lapses --
+# publishing that session's retained LWT "offline" *after* the replacement has
+# already published "online", leaving every sauna entity unavailable in HA.
+# A fixed id makes the broker perform a session takeover instead, so the stale
+# will is published during our CONNECT and our "online" is always last.
+_CLIENT_ID = "sauna_ctrl_bridge"
+
 _ACTUATOR_DEFAULTS = {
     "Kiuas_Button_LED":     False,
     "Loyly_Button_LED":     False,
@@ -230,7 +239,9 @@ class MQTTBridge:
             qos=1,
             retain=True,
         )
-        async with aiomqtt.Client(_BROKER, port=_PORT, will=will) as client:
+        async with aiomqtt.Client(
+            _BROKER, port=_PORT, identifier=_CLIENT_ID, will=will
+        ) as client:
             self._client = client
             # Force the next availability decision to publish (the retained LWT
             # may have flipped us offline while MQTT was down).
